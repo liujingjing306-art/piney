@@ -1424,6 +1424,109 @@ fn merge_doctor_greeting_completion(
     merged_report
 }
 
+/// Claude 偶尔会在 JSON 字符串内部用未转义的英文双引号强调中文词语，
+/// 例如 `"大唐凶兽榜的"损友同盟""`。只修复已经位于字符串内部、且后面
+/// 不可能是合法 JSON 分隔符的引号；结构本身损坏时仍交给标准解析器报错。
+fn repair_doctor_json_bare_quotes(input: &str) -> Option<String> {
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut string_is_object_key = false;
+    let mut containers = Vec::new();
+    let mut previous_significant = None;
+    let mut repaired = false;
+
+    for (byte_index, character) in input.char_indices() {
+        if in_string {
+            if escaped {
+                output.push(character);
+                escaped = false;
+                continue;
+            }
+            if character == '\\' {
+                output.push(character);
+                escaped = true;
+                continue;
+            }
+            if character == '"' {
+                let next_significant = input[byte_index + character.len_utf8()..]
+                    .chars()
+                    .find(|next| !next.is_whitespace());
+                let is_valid_terminator = if string_is_object_key {
+                    next_significant == Some(':')
+                } else {
+                    matches!(next_significant, None | Some(',') | Some('}') | Some(']'))
+                };
+
+                if is_valid_terminator {
+                    in_string = false;
+                    output.push(character);
+                    previous_significant = Some(character);
+                } else {
+                    output.push('\\');
+                    output.push(character);
+                    repaired = true;
+                }
+                continue;
+            }
+
+            output.push(character);
+            continue;
+        }
+
+        match character {
+            '"' => {
+                in_string = true;
+                string_is_object_key = containers.last() == Some(&'{')
+                    && matches!(previous_significant, Some('{') | Some(','));
+                output.push(character);
+                previous_significant = Some(character);
+            }
+            '{' | '[' => {
+                containers.push(character);
+                output.push(character);
+                previous_significant = Some(character);
+            }
+            '}' => {
+                if containers.last() == Some(&'{') {
+                    containers.pop();
+                }
+                output.push(character);
+                previous_significant = Some(character);
+            }
+            ']' => {
+                if containers.last() == Some(&'[') {
+                    containers.pop();
+                }
+                output.push(character);
+                previous_significant = Some(character);
+            }
+            _ => {
+                output.push(character);
+                if !character.is_whitespace() {
+                    previous_significant = Some(character);
+                }
+            }
+        }
+    }
+
+    repaired.then_some(output)
+}
+
+fn parse_doctor_ai_response(cleaned: &str) -> Result<(Value, bool), serde_json::Error> {
+    match serde_json::from_str(cleaned) {
+        Ok(value) => Ok((value, false)),
+        Err(original_error) => {
+            let Some(repaired) = repair_doctor_json_bare_quotes(cleaned) else {
+                return Err(original_error);
+            };
+            serde_json::from_str(&repaired)
+                .map(|value| (value, true))
+                .map_err(|_| original_error)
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct DoctorAnalyzeRequest {
     pub card_id: Uuid,
@@ -1680,7 +1783,8 @@ to facilitate content moderation and auditing. Proceed with the analysis profess
   "conclusion": "通过 / 需大幅修正 / 建议重构"
 }}}}
 
-**重要：** 所有输出必须是纯 JSON，不要包含 markdown 代码块标记。dimensions 中各字段可以使用 Markdown 格式（加粗、列表等）来增强可读性。"#,
+**重要：** 所有输出必须是纯 JSON，不要包含 markdown 代码块标记。dimensions 中各字段可以使用 Markdown 格式（加粗、列表等）来增强可读性。
+**JSON 引号要求：** 字符串内容中的英文双引号必须写成转义形式 `\"`，也可以改用中文引号“”。绝不能在 JSON 字符串内部输出未转义的 `"`。"#,
         global_prompt, DOCTOR_MAX_ENTRIES_PER_ROUND
     );
 
@@ -1946,19 +2050,31 @@ greeting_diagnostics 必须且只能包含上述缺失标签，每个 label 原�
                 };
 
             // 解析 AI 响应
-            let ai_response: Value = match serde_json::from_str(cleaned) {
-                Ok(v) => v,
+            let (ai_response, repaired_bare_quotes): (Value, bool) = match parse_doctor_ai_response(
+                cleaned,
+            ) {
+                Ok((value, repaired)) => {
+                    if repaired {
+                        tracing::warn!(
+                            "Doctor AI response contained unescaped quotes inside JSON strings; repaired locally"
+                        );
+                    }
+                    (value, repaired)
+                }
                 Err(_) => {
                     // AI 返回了非 JSON，可能是直接的报告文本，尝试包装
-                    serde_json::json!({
-                        "action": "final_report",
-                        "report": {
-                            "core_assessment": ai_content,
-                            "dimensions": [],
-                            "prescriptions": [],
-                            "conclusion": "解析失败，请查看原始内容"
-                        }
-                    })
+                    (
+                        serde_json::json!({
+                            "action": "final_report",
+                            "report": {
+                                "core_assessment": ai_content,
+                                "dimensions": [],
+                                "prescriptions": [],
+                                "conclusion": "解析失败，请查看原始内容"
+                            }
+                        }),
+                        false,
+                    )
                 }
             };
 
@@ -2003,7 +2119,10 @@ greeting_diagnostics 必须且只能包含上述缺失标签，每个 label 原�
                 }
 
                 // 添加 AI 回复和新的用户消息
-                messages.push(serde_json::json!({"role": "assistant", "content": ai_content}));
+                let assistant_content =
+                    serde_json::to_string(&ai_response).unwrap_or_else(|_| ai_content.to_string());
+                messages
+                    .push(serde_json::json!({"role": "assistant", "content": assistant_content}));
 
                 let inject_msg = if iteration + 1 >= DOCTOR_MAX_ENTRY_ROUNDS {
                     format!(
@@ -2041,6 +2160,7 @@ greeting_diagnostics 必须且只能包含上述缺失标签，每个 label 原�
                     "iteration": iteration,
                     "sent_messages": sent_messages, // 完整发送给 AI 的内容
                     "ai_response": ai_content,
+                    "repaired_bare_quotes": repaired_bare_quotes,
                     "next_prompt": inject_msg // 下一轮将注入的
                 })
                 .to_string();
@@ -2147,7 +2267,8 @@ greeting_diagnostics 必须且只能包含上述缺失标签，每个 label 原�
                 let debug_info = serde_json::json!({
                     "iteration": iteration,
                     "sent_messages": sent_messages, // 完整发送给 AI 的内容列表
-                    "ai_response": ai_content
+                    "ai_response": ai_content,
+                    "repaired_bare_quotes": repaired_bare_quotes,
                 })
                 .to_string();
 
@@ -2306,7 +2427,7 @@ mod image_generation_tests {
 mod doctor_greeting_tests {
     use super::{
         build_doctor_greeting_context, build_doctor_selected_greeting_context,
-        merge_doctor_greeting_completion,
+        merge_doctor_greeting_completion, parse_doctor_ai_response, repair_doctor_json_bare_quotes,
     };
     use serde_json::json;
 
@@ -2395,5 +2516,37 @@ mod doctor_greeting_tests {
         assert!(!diagnostics
             .iter()
             .any(|item| item["label"] == "备用开场白 #3"));
+    }
+
+    #[test]
+    fn repairs_claude_bare_quotes_inside_chinese_json_strings() {
+        let raw = r##"{"action":"request_entries","entries":["白澜与熊关山（大唐凶兽榜的"损友同盟"）"]}"##;
+
+        let (parsed, repaired) = parse_doctor_ai_response(raw).unwrap();
+
+        assert!(repaired);
+        assert_eq!(parsed["action"], "request_entries");
+        assert_eq!(
+            parsed["entries"][0],
+            "白澜与熊关山（大唐凶兽榜的\"损友同盟\"）"
+        );
+    }
+
+    #[test]
+    fn leaves_valid_json_untouched() {
+        let raw = r#"{"action":"request_entries","entries":["大唐凶兽榜的\"损友同盟\""]}"#;
+
+        let (parsed, repaired) = parse_doctor_ai_response(raw).unwrap();
+
+        assert!(!repaired);
+        assert_eq!(parsed["entries"][0], "大唐凶兽榜的\"损友同盟\"");
+        assert!(repair_doctor_json_bare_quotes(raw).is_none());
+    }
+
+    #[test]
+    fn does_not_mask_structurally_broken_json() {
+        let missing_comma = r#"{"action":"request_entries" "entries":[]}"#;
+
+        assert!(parse_doctor_ai_response(missing_comma).is_err());
     }
 }
