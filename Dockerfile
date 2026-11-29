@@ -23,15 +23,15 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
 
-RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/root/.cargo/git \
+RUN --mount=type=cache,id=piney-cargo-registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=piney-cargo-git,target=/root/.cargo/git \
     cargo chef cook --release --recipe-path recipe.json
 
 COPY . .
 RUN sed -i 's/"src-tauri",//' Cargo.toml
 
-RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/root/.cargo/git \
+RUN --mount=type=cache,id=piney-cargo-registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=piney-cargo-git,target=/root/.cargo/git \
     cargo build --release
 
 FROM node:20-slim AS frontend-builder
@@ -61,9 +61,8 @@ ENV RUN_MODE=server \
     DATA_DIR=/app/data
 
 EXPOSE 9696
-VOLUME ["/app/data"]
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:9696/api/health || exit 1
+    CMD curl -f "http://localhost:${PORT}/api/health" || exit 1
 
 CMD ["/app/piney"]
