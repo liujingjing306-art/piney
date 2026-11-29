@@ -23,15 +23,15 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
 
-RUN --mount=type=cache,id=piney-cargo-registry,target=/root/.cargo/registry \
-    --mount=type=cache,id=piney-cargo-git,target=/root/.cargo/git \
+RUN --mount=type=cache,id=s/76a55a49-f6d2-4284-9c5f-d53f1a026a67-/root/.cargo/registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=s/76a55a49-f6d2-4284-9c5f-d53f1a026a67-/root/.cargo/git,target=/root/.cargo/git \
     cargo chef cook --release --recipe-path recipe.json
 
 COPY . .
 RUN sed -i 's/"src-tauri",//' Cargo.toml
 
-RUN --mount=type=cache,id=piney-cargo-registry,target=/root/.cargo/registry \
-    --mount=type=cache,id=piney-cargo-git,target=/root/.cargo/git \
+RUN --mount=type=cache,id=s/76a55a49-f6d2-4284-9c5f-d53f1a026a67-/root/.cargo/registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=s/76a55a49-f6d2-4284-9c5f-d53f1a026a67-/root/.cargo/git,target=/root/.cargo/git \
     cargo build --release
 
 FROM node:20-slim AS frontend-builder
