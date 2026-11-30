@@ -15,7 +15,10 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statemen
 
 use flate2::read::GzDecoder;
 use serde::Serialize;
-use std::{fs, io::Write};
+use std::{
+    fs,
+    io::{Read, Write},
+};
 use tar::{Archive, Builder};
 use tokio::io::duplex;
 use tokio_util::io::{ReaderStream, SyncIoBridge}; // 用于流式传输
@@ -36,6 +39,26 @@ pub struct ImportResponse {
     username: String,
     message: String,
     token: Option<String>, // 新增：恢复成功后返回新 Token
+}
+
+fn validate_tar_archive<R: Read>(reader: R) -> bool {
+    let mut archive = Archive::new(reader);
+    let entries = match archive.entries() {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+
+    for entry in entries {
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return false,
+        };
+        if std::io::copy(&mut entry, &mut std::io::sink()).is_err() {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// 获取 data 目录路径
@@ -225,16 +248,15 @@ pub async fn import_backup(
     let is_valid = {
         let data_clone = data.clone();
         tokio::task::spawn_blocking(move || {
-            // 尝试当作 Tar 读取
-            let mut archive = Archive::new(&data_clone[..]);
-            if archive.entries().is_ok() {
+            // Fully read every entry before deleting any current data. Merely
+            // creating the entries iterator does not detect a truncated tail.
+            if validate_tar_archive(&data_clone[..]) {
                 return true;
             }
 
             // 尝试当作 Gzip 读取
             let decoder = GzDecoder::new(&data_clone[..]);
-            let mut archive = Archive::new(decoder);
-            archive.entries().is_ok()
+            validate_tar_archive(decoder)
         })
         .await
         .unwrap_or(false)
