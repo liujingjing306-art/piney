@@ -11,11 +11,11 @@ use axum::{
 };
 use chrono::{Duration, Local, Utc};
 use jsonwebtoken::{encode, EncodingKey, Header};
-use sea_orm::{Database, DatabaseConnection};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 
 use flate2::read::GzDecoder;
 use serde::Serialize;
-use std::fs;
+use std::{fs, io::Write};
 use tar::{Archive, Builder};
 use tokio::io::duplex;
 use tokio_util::io::{ReaderStream, SyncIoBridge}; // 用于流式传输
@@ -44,7 +44,9 @@ fn get_data_dir() -> std::path::PathBuf {
 }
 
 /// GET /api/backup/export - 导出系统数据为 .piney 文件 (流式传输)
-pub async fn export_backup() -> Result<impl IntoResponse, (StatusCode, String)> {
+pub async fn export_backup(
+    State(db): State<DatabaseConnection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
     let data_dir = get_data_dir();
 
     if !data_dir.exists() {
@@ -54,12 +56,40 @@ pub async fn export_backup() -> Result<impl IntoResponse, (StatusCode, String)> 
     let timestamp = Local::now().format("%Y%m%d_%H%M%S");
     let filename = format!("piney_backup_{}.piney", timestamp);
 
+    // The live SQLite database uses WAL mode. Archiving piney.db together with a
+    // WAL file that is changing underneath tar can produce a truncated backup.
+    // VACUUM INTO creates a consistent, standalone database snapshot first.
+    let temp_dir = data_dir.join("temp");
+    fs::create_dir_all(&temp_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建备份临时目录失败: {}", e),
+        )
+    })?;
+    let snapshot_path = temp_dir.join(format!(
+        "piney-backup-{}.db",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let escaped_snapshot_path = snapshot_path.to_string_lossy().replace('\'', "''");
+    db.execute(Statement::from_string(
+        DbBackend::Sqlite,
+        format!("VACUUM INTO '{}';", escaped_snapshot_path),
+    ))
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建数据库快照失败: {}", e),
+        )
+    })?;
+
     // 1. 创建内存管道 (4MB 缓冲区，优化 200MB/s+ 高速下载体验)
     // reader 给 Axum 返回给前端作为 Response Body
     // writer 给 tar::Builder 写入数据
     let (reader, writer) = duplex(4 * 1024 * 1024);
 
     let data_dir_clone = data_dir.clone();
+    let snapshot_path_clone = snapshot_path.clone();
 
     // 2. 启动后台任务进行打包
     // 使用 SyncIoBridge 将 异步writer 转换为 同步write，供同步的 tar 库使用
@@ -83,7 +113,13 @@ pub async fn export_backup() -> Result<impl IntoResponse, (StatusCode, String)> 
                     // - temp 目录
                     // - config.yml (用户名/密码)
                     // - .jwt_secret (JWT 密钥)
-                    if filename == "temp" || filename == "config.yml" || filename == ".jwt_secret" {
+                    if filename == "temp"
+                        || filename == "config.yml"
+                        || filename == ".jwt_secret"
+                        || filename == "piney.db"
+                        || filename == "piney.db-wal"
+                        || filename == "piney.db-shm"
+                    {
                         continue;
                     }
 
@@ -105,13 +141,29 @@ pub async fn export_backup() -> Result<impl IntoResponse, (StatusCode, String)> 
                 }
             }
 
+            // Store the consistent snapshot under the original database name so
+            // import remains backward compatible with existing .piney files.
+            tar_builder
+                .append_path_with_name(&snapshot_path_clone, "piney.db")
+                .map_err(|e| format!("写入数据库快照失败: {}", e))?;
+
             // 完成打包
             tar_builder
                 .finish()
                 .map_err(|e| format!("Tar finish failed: {}", e))?;
+            let mut writer = tar_builder
+                .into_inner()
+                .map_err(|e| format!("Tar writer finalize failed: {}", e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Tar writer flush failed: {}", e))?;
 
             Ok(())
         })();
+
+        if let Err(e) = fs::remove_file(&snapshot_path_clone) {
+            error!("清理备份数据库快照失败 {:?}: {}", snapshot_path_clone, e);
+        }
 
         if let Err(e) = result {
             // 在流传输过程中发生错误，只能记录日志，无法修改 HTTP 状态码
